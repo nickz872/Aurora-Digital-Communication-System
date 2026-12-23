@@ -1,1 +1,1 @@
-# Aurora-Digital-Communicaton-System.
+# Aurora-Digital-Communication-System
