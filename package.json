@@ -1,0 +1,26 @@
+{
+  "name": "digital-case-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Coordinates several parties toward one agreed solution. Bare skeleton: Demo mode, mock providers, no live sending.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "^5"
+  }
+}
