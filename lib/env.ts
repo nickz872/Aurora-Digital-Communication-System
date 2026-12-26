@@ -3,10 +3,8 @@
  *
  * - Reports MISSING VARIABLE NAMES ONLY. It never logs, returns or throws
  *   a secret value.
- * - Defaults to Demo mode. Live mode needs APP_MODE=live AND the core
- *   live variables. Each channel (calls, SMS, email) goes live only when
- *   its own variables are present AND LIVE_SENDING_ENABLED=true.
- *   Anything missing falls back to the mock provider for that channel.
+ * - This build has only demo providers. Keep requested configuration
+ *   separate from effective capabilities, including with complete keys.
  * - No dependencies. Import only from server code (route handlers,
  *   server actions, instrumentation.ts). Browser code should read
  *   NEXT_PUBLIC_* variables directly by their literal names.
@@ -18,6 +16,7 @@ export type ChannelMode = "mock" | "live";
 
 export interface EnvStatus {
   mode: AppMode;
+  liveRequested: boolean;
   /** Why the app is in Demo mode, if it is. Plain text, no values. */
   demoReason: string | null;
   liveSendingEnabled: boolean;
@@ -98,22 +97,15 @@ export function getEnvStatus(): EnvStatus {
   if (!supabasePublicKeyName()) core.push("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY");
   if (core.length) missing.core = core;
 
-  let mode: AppMode = "demo";
-  let demoReason: string | null = null;
-  if (requested !== "live") {
-    demoReason = "APP_MODE is not set to live.";
-  } else if (core.length) {
-    demoReason = "APP_MODE=live but core variables are missing.";
-  } else {
-    mode = "live";
-  }
-
-  const liveSendingEnabled = (process.env.LIVE_SENDING_ENABLED ?? "").trim().toLowerCase() === "true";
+  const liveRequested = requested === "live";
+  const demoReason = liveRequested
+    ? "Live adapters are unavailable in this build. All actions use simulated data."
+    : "APP_MODE is not set to live.";
   const pilotRecipientSet = has("PILOT_RECIPIENT");
-  if (mode === "live" && liveSendingEnabled && !pilotRecipientSet) {
-    warnings.push("LIVE_SENDING_ENABLED=true but PILOT_RECIPIENT is blank. Live sending stays off until a pilot recipient is set.");
+  if (liveRequested) warnings.push(demoReason);
+  if ((process.env.LIVE_SENDING_ENABLED ?? "").trim().toLowerCase() === "true") {
+    warnings.push("Live sending is disabled in this build.");
   }
-  const sendingAllowed = mode === "live" && liveSendingEnabled && pilotRecipientSet;
 
   // Per channel.
   const voiceMissing = missingFrom(VOICE);
@@ -126,22 +118,16 @@ export function getEnvStatus(): EnvStatus {
   if (smsMissing.length) missing.sms = smsMissing;
   if (emailMissing.length) missing.email = emailMissing;
 
-  const channels: Record<Channel, ChannelMode> = {
-    voice: sendingAllowed && !voiceMissing.length ? "live" : "mock",
-    sms: sendingAllowed && !smsMissing.length ? "live" : "mock",
-    email: sendingAllowed && !emailMissing.length ? "live" : "mock",
-  };
-
-  const ai = mode === "live" && has("OPENAI_API_KEY") ? "openai" : "mock";
   if (!has("OPENAI_API_KEY")) missing.ai = ["OPENAI_API_KEY"];
 
   cached = {
-    mode,
+    mode: "demo",
+    liveRequested,
     demoReason,
-    liveSendingEnabled: sendingAllowed,
+    liveSendingEnabled: false,
     pilotRecipientSet,
-    channels,
-    ai,
+    channels: { voice: "mock", sms: "mock", email: "mock" },
+    ai: "mock",
     stripePaymentLink: has("NEXT_PUBLIC_STRIPE_PAYMENT_LINK_URL"),
     supabaseSecretKey: has("SUPABASE_SECRET_KEY"),
     missing,

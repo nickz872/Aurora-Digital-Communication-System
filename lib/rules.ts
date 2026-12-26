@@ -16,7 +16,7 @@ export const MAX_CALL_GOALS = 5;
 // ---------- 2. Cross-party privacy ----------------------------------
 
 export function hasConsent(consents: ConsentGrant[], item: TrackedItem, toPartyId: string): boolean {
-  return consents.some((c) => c.itemId === item.id && c.fromPartyId === item.partyId && c.toPartyId === toPartyId);
+  return consents.some((c) => c.caseId === item.caseId && c.itemId === item.id && c.fromPartyId === item.partyId && c.toPartyId === toPartyId);
 }
 
 /** Can `item` be shown to `toPartyId`? Their own items and non-private items: yes. Others' private items: only with consent. */
@@ -28,19 +28,25 @@ export function canShare(item: TrackedItem, toPartyId: string, consents: Consent
 
 /** Items a party is allowed to see. Use this to build AI draft context. */
 export function visibleItemsFor(snap: CaseSnapshot, partyId: string): TrackedItem[] {
-  return snap.items.filter((i) => canShare(i, partyId, snap.consents));
+  if (!snap.parties.some((p) => p.caseId === snap.case.id && p.id === partyId)) return [];
+  return snap.items.filter((i) => i.caseId === snap.case.id && canShare(i, partyId, snap.consents));
 }
 
 /** Returns blocking problems for an outbound action. Empty array = OK to approve. */
 export function checkOutbound(snap: CaseSnapshot, action: OutboundAction): string[] {
   const problems: string[] = [];
-  const party = snap.parties.find((p) => p.id === action.partyId);
+  if (action.caseId !== snap.case.id) return ["Wrong case."];
+  if (!["email", "sms", "call"].includes(action.channel)) return ["Unsupported channel."];
+  const party = snap.parties.find((p) => p.id === action.partyId && p.caseId === snap.case.id);
   if (!party) return ["Unknown recipient."];
   if (party.role === "self") problems.push("Messages to yourself aren't sent through the app.");
 
   for (const itemId of action.includedItemIds) {
     const item = snap.items.find((i) => i.id === itemId);
-    if (!item) continue;
+    if (!item || item.caseId !== snap.case.id) {
+      problems.push("An included item is unavailable in this case.");
+      continue;
+    }
     if (!canShare(item, party.id, snap.consents)) {
       const owner = snap.parties.find((p) => p.id === item.partyId);
       problems.push(`Includes private info from ${owner?.name ?? "another party"} without their permission to share it with ${party.name}.`);
@@ -48,7 +54,7 @@ export function checkOutbound(snap: CaseSnapshot, action: OutboundAction): strin
   }
 
   const to = recipientFor(party, action.channel);
-  if (!to) problems.push(`${party.name} has no ${action.channel === "email" ? "email address" : "phone number"} on file.`);
+  if (!to?.trim()) problems.push(`${party.name} has no ${action.channel === "email" ? "email address" : "phone number"} on file.`);
 
   if (action.channel === "call") {
     const goals = callGoals(action.body);
@@ -69,9 +75,9 @@ export function callGoals(body: string): string[] {
 
 // ---------- 4. One approval, one action ------------------------------
 
-export function fingerprint(action: Pick<OutboundAction, "id" | "partyId" | "channel" | "subject" | "body" | "includedItemIds">): string {
+export function fingerprint(action: Pick<OutboundAction, "caseId" | "id" | "partyId" | "channel" | "subject" | "body" | "includedItemIds">): string {
   return sha256(
-    JSON.stringify([action.id, action.partyId, action.channel, action.subject ?? "", action.body, [...action.includedItemIds].sort()]),
+    JSON.stringify([action.caseId, action.id, action.partyId, action.channel, action.subject ?? "", action.body, [...action.includedItemIds].sort()]),
   );
 }
 

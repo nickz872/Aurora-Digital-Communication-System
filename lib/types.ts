@@ -57,7 +57,7 @@ export interface ConsentGrant {
   note: string;
 }
 
-export type OutboundStatus = "draft" | "sent" | "blocked" | "cancelled";
+export type OutboundStatus = "draft" | "simulating" | "sent" | "blocked" | "cancelled";
 
 export interface OutboundAction {
   id: string;

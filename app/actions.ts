@@ -7,8 +7,9 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { DEMO_REPLIES } from "@/lib/demo/data";
-import { canSendLive, getEnvStatus } from "@/lib/env";
+import { getEnvStatus } from "@/lib/env";
 import { newId, nowIso } from "@/lib/ids";
+import { mockEmail, mockSms, mockVoice } from "@/lib/providers/mock";
 import { getProviders } from "@/lib/providers";
 import { approvalIsValid, callGoals, checkOutbound, fingerprint, recipientFor, visibleItemsFor } from "@/lib/rules";
 import { getStore } from "@/lib/store";
@@ -39,7 +40,8 @@ export async function draftOutbound(form: FormData) {
   const store = getStore();
   const snap = await store.get(caseId);
   const party = snap?.parties.find((p) => p.id === partyId);
-  if (!snap || !party) return;
+  if (!snap || !party || party.caseId !== caseId || party.role === "self") return;
+  if (!["email", "sms", "call"].includes(channel)) return;
 
   const draft = await getProviders().ai.draftMessage({
     caseTitle: snap.case.title,
@@ -73,69 +75,78 @@ export async function saveDraft(form: FormData) {
   refresh(caseId, partyId);
 }
 
-/**
- * The owner approves ONE action and it is sent ONCE.
- * Approval is bound to the exact content; it is marked used after the send.
- * If anything is wrong, it is blocked and nothing is sent.
- */
+/** Reserve exactly the draft the owner reviewed, before starting any asynchronous work. */
 export async function approveAndSend(form: FormData) {
   const caseId = str(form, "caseId");
   const actionId = str(form, "actionId");
-  if (str(form, "confirm") !== "yes") return; // owner must tick the box themselves
+  const version = str(form, "version");
+  if (!version || str(form, "confirm") !== "yes") return;
 
   const store = getStore();
-  const snap = await store.get(caseId);
-  const action = snap?.outbound.find((a) => a.id === actionId);
-  if (!snap || !action || action.status !== "draft") return;
-  const party = snap.parties.find((p) => p.id === action.partyId)!;
+  if (!(await store.get(caseId))) return;
+  const approvalId = newId("apr");
+  // The demo store runs this mutation synchronously against the latest snapshot.
+  const reserved = await store.update(caseId, (s) => {
+    const a = s.outbound.find((x) => x.id === actionId);
+    if (!a || a.status !== "draft" || a.approvalId) return;
+    const approval = { id: approvalId, actionId, fingerprint: version, approvedBy: OWNER, approvedAt: nowIso() };
+    if (!approvalIsValid(approval, a)) return;
 
-  const problems = checkOutbound(snap, action);
-  if (problems.length) {
-    await store.update(caseId, (s) => {
-      const a = s.outbound.find((x) => x.id === actionId)!;
+    const problems = checkOutbound(s, a);
+    if (problems.length) {
       a.status = "blocked";
       a.blockedReason = problems.join(" ");
-      s.timeline.push(event(caseId, { partyId: a.partyId, kind: "outbound_blocked", channel: a.channel, summary: `Blocked ${a.channel} to ${party.name}. Nothing was sent.`, detail: a.blockedReason }));
-    });
-    refresh(caseId, action.partyId);
+      s.timeline.push(event(caseId, { partyId: a.partyId, kind: "outbound_blocked", channel: a.channel, summary: "Simulation blocked. Nothing was sent.", detail: a.blockedReason }));
+      return;
+    }
+
+    a.status = "simulating";
+    a.approvalId = approvalId;
+    s.approvals.push({ ...approval, usedAt: nowIso() });
+    s.timeline.push(event(caseId, { partyId: a.partyId, kind: "approval_granted", channel: a.channel, summary: "You approved one simulation." }));
+  });
+  const action = reserved.outbound.find((a) => a.id === actionId);
+  if (!action || action.status !== "simulating" || action.approvalId !== approvalId) {
+    refresh(caseId, action?.partyId);
     return;
   }
 
-  // 1. Record a single-use approval for this exact content.
-  const approval = { id: newId("apr"), actionId, fingerprint: fingerprint(action), approvedBy: OWNER, approvedAt: nowIso() };
-  if (!approvalIsValid(approval, action)) return;
-
-  // 2. Send once. Live only if env + pilot recipient allow it; otherwise mock.
+  const party = reserved.parties.find((p) => p.id === action.partyId)!;
   const to = recipientFor(party, action.channel)!;
-  const providers = getProviders();
-  const live = canSendLive(action.channel === "call" ? "voice" : action.channel, to);
-  void live; // the skeleton has no live adapters, so getProviders() returns mocks either way
-  const result =
-    action.channel === "call"
-      ? await providers.voice.placeCall({ to, goals: callGoals(action.body), partyName: party.name })
-      : action.channel === "sms"
-        ? await providers.sms.sendSms({ to, body: action.body })
-        : await providers.email.sendEmail({ to, subject: action.subject ?? "", body: action.body });
+  let messageId: string | undefined;
+  try {
+    // This milestone is simulation-only, even with provider credentials configured.
+    const result =
+      action.channel === "call"
+        ? await mockVoice.placeCall({ to, goals: callGoals(action.body), partyName: party.name })
+        : action.channel === "sms"
+          ? await mockSms.sendSms({ to, body: action.body })
+          : await mockEmail.sendEmail({ to, subject: action.subject ?? "", body: action.body });
+    if (result.simulated) messageId = result.providerMessageId;
+  } catch {
+    // The approval remains spent. A new attempt needs a new draft and consent.
+  }
 
-  // 3. Mark the approval used and the action sent. No automatic resend.
   await store.update(caseId, (s) => {
-    const a = s.outbound.find((x) => x.id === actionId)!;
-    s.approvals.push({ ...approval, usedAt: nowIso() });
+    const a = s.outbound.find((x) => x.id === actionId);
+    if (!a || a.status !== "simulating" || a.approvalId !== approvalId) return;
+    if (!messageId) {
+      a.status = "blocked";
+      a.blockedReason = "Simulation failed. Nothing was sent. Copy to a new draft to try again.";
+      s.timeline.push(event(caseId, { partyId: a.partyId, kind: "outbound_blocked", channel: a.channel, summary: a.blockedReason }));
+      return;
+    }
     a.status = "sent";
-    a.approvalId = approval.id;
     a.sentAt = nowIso();
-    a.providerMessageId = result.providerMessageId;
-    a.simulated = result.simulated;
-    s.timeline.push(event(caseId, { partyId: a.partyId, kind: "approval_granted", channel: a.channel, summary: `You approved one ${a.channel} to ${party.name}.` }));
-    s.timeline.push(
-      event(caseId, {
-        partyId: a.partyId,
-        kind: "outbound_sent",
-        channel: a.channel,
-        summary: result.simulated ? `${labelFor(a.channel)} to ${party.name} simulated (Demo, nothing sent).` : `${labelFor(a.channel)} to ${party.name} sent.`,
-        detail: a.body,
-      }),
-    );
+    a.providerMessageId = messageId;
+    a.simulated = true;
+    s.timeline.push(event(caseId, {
+      partyId: a.partyId,
+      kind: "outbound_sent",
+      channel: a.channel,
+      summary: `${labelFor(a.channel)} to ${party.name} simulated (Demo, nothing sent).`,
+      detail: a.body,
+    }));
   });
   refresh(caseId, action.partyId);
 }
@@ -172,7 +183,7 @@ export async function copyToNewDraft(form: FormData) {
 export async function simulateReply(form: FormData) {
   const caseId = str(form, "caseId");
   const partyId = str(form, "partyId");
-  if (getEnvStatus().mode !== "demo") return;
+  if (getEnvStatus().liveRequested) return;
   const store = getStore();
   const snap = await store.get(caseId);
   const party = snap?.parties.find((p) => p.id === partyId);
@@ -228,8 +239,9 @@ export async function addItem(form: FormData) {
   const kind = str(form, "kind") as ItemKind;
   const text = str(form, "text").trim();
   const topic = str(form, "topic").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_") || "general";
-  if (!text || kind === "confirmation") return; // confirmations come only from an explicit reply or the owner's own agreement step
+  if (!text || !["need", "proposal", "pending_decision"].includes(kind)) return; // confirmations come only from an explicit reply or the owner's own agreement step
   await getStore().update(caseId, (s) => {
+    if (!s.parties.some((p) => p.id === partyId && p.caseId === caseId)) return;
     s.items.push({ id: newId("itm"), caseId, partyId, kind, topic, text, private: str(form, "private") === "yes", source: "manual", createdAt: nowIso() });
     s.timeline.push(event(caseId, { partyId, kind: "item_recorded", summary: `Recorded ${kind.replace("_", " ")}: ${text}` }));
   });
@@ -247,7 +259,7 @@ export async function grantConsent(form: FormData) {
   await getStore().update(caseId, (s) => {
     const item = s.items.find((i) => i.id === itemId);
     const to = s.parties.find((p) => p.id === toPartyId);
-    if (!item || !to || item.partyId === toPartyId) return;
+    if (!item || !to || item.caseId !== caseId || to.caseId !== caseId || item.partyId === toPartyId) return;
     partyId = item.partyId;
     s.consents.push({ id: newId("cns"), caseId, itemId, fromPartyId: item.partyId, toPartyId, grantedAt: nowIso(), note });
     s.timeline.push(event(caseId, { partyId: item.partyId, kind: "consent_granted", summary: `Permission recorded to share one item with ${to.name}.`, detail: note }));
@@ -286,7 +298,7 @@ export async function ownerConfirmAgreement(form: FormData) {
 }
 
 export async function resetDemo() {
-  if (getEnvStatus().mode !== "demo") return;
+  if (getEnvStatus().liveRequested) return;
   await getStore().reset();
   revalidatePath("/", "layout");
   redirect("/");

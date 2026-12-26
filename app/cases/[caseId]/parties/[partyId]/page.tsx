@@ -14,7 +14,7 @@ import {
 import { CHANNEL_LABEL, KIND_LABEL, KIND_ORDER, when } from "@/components/labels";
 import { getEnvStatus } from "@/lib/env";
 import { shortName } from "@/lib/ids";
-import { canShare, checkOutbound, MAX_CALL_GOALS } from "@/lib/rules";
+import { canShare, checkOutbound, fingerprint, MAX_CALL_GOALS } from "@/lib/rules";
 import { getStore } from "@/lib/store";
 import type { ContactMethod } from "@/lib/types";
 
@@ -26,7 +26,7 @@ export default async function PartyPage({ params }: { params: Promise<{ caseId: 
   const party = snap?.parties.find((p) => p.id === partyId);
   if (!snap || !party || party.role === "self") notFound();
 
-  const demo = getEnvStatus().mode === "demo";
+  const demo = !getEnvStatus().liveRequested;
   const items = snap.items.filter((i) => i.partyId === partyId);
   const othersItems = snap.items.filter((i) => i.partyId !== partyId);
   const otherParties = snap.parties.filter((p) => p.id !== partyId);
@@ -207,14 +207,15 @@ export default async function PartyPage({ params }: { params: Promise<{ caseId: 
               </ul>
             )}
             <form action={approveAndSend} className="stack">
+              <input type="hidden" name="version" value={fingerprint(a)} />
               <input type="hidden" name="caseId" value={caseId} />
               <input type="hidden" name="actionId" value={a.id} />
               <label className="check">
                 <input type="checkbox" name="confirm" value="yes" required />
-                <span>I approve sending this one {CHANNEL_LABEL[a.channel].toLowerCase()} to {party.name}, once.</span>
+                <span>I approve simulating this one {CHANNEL_LABEL[a.channel].toLowerCase()} to {party.name}, once.</span>
               </label>
-              <button type="submit">{demo ? "Approve and simulate send" : "Approve and send"}</button>
-              <p className="muted">This sends the last saved version. Tap Save changes first if you edited it.</p>
+              <button type="submit">Approve and simulate send</button>
+              <p className="muted">Only the saved version is simulated. Save any edits before approving. Nothing is sent.</p>
             </form>
             <form action={cancelDraft}>
               <input type="hidden" name="caseId" value={caseId} />
@@ -233,7 +234,7 @@ export default async function PartyPage({ params }: { params: Promise<{ caseId: 
               <div className="spread">
                 <span>{CHANNEL_LABEL[a.channel]} · {when(a.sentAt ?? a.createdAt)}</span>
                 <span className={`badge ${a.status === "sent" ? "ok" : a.status === "blocked" ? "bad" : ""}`}>
-                  {a.status === "sent" ? (a.simulated ? "Simulated" : "Sent") : a.status === "blocked" ? "Blocked" : "Cancelled"}
+                  {a.status === "simulating" ? "Simulating" : a.status === "sent" ? (a.simulated ? "Simulated" : "Sent") : a.status === "blocked" ? "Blocked" : "Cancelled"}
                 </span>
               </div>
               <pre className="body">{a.body}</pre>
